@@ -27,6 +27,7 @@ def fetch_and_produce(producer):
     except Exception as e:
         print(f"Producer error: {e}")
 
+#basic data quality checks: non-null, price > 0 and < 10M
 def check_quality(df, layer):
     total = df.count()
     nulls = df.filter(col("coin").isNull() | col("price_usd").isNull()).count()
