@@ -120,7 +120,7 @@ query = raw_stream.writeStream \
     .foreachBatch(process_batch) \
     .option("checkpointLocation", f"{BASE_PATH}/checkpoints/crypto") \
     .trigger(processingTime="15 seconds") \
-    .start() 
+    .start()
 
 try:
     query.awaitTermination()
