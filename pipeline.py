@@ -1,10 +1,11 @@
 import json
 import time
+import threading
 import requests
-import os
+from transforms import check_quality
 from kafka import KafkaProducer
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import from_json, col, current_timestamp, avg, window
+from pyspark.sql.functions import from_json, col, current_timestamp, avg
 from pyspark.sql.types import StructType, StructField, StringType, DoubleType
 
 COINS = ["bitcoin", "ethereum", "solana"]
@@ -18,6 +19,7 @@ def fetch_and_produce(producer):
             params={"ids": ",".join(COINS), "vs_currencies": "usd"},
             timeout=10
         )
+        resp.raise_for_status()
         data = resp.json()
         for coin, info in data.items():
             msg = {"coin": coin, "price_usd": info["usd"], "ts": time.time()}
@@ -26,26 +28,6 @@ def fetch_and_produce(producer):
         producer.flush()
     except Exception as e:
         print(f"Producer error: {e}")
-
-#basic data quality checks: non-null, price > 0 and < 10M
-def check_quality(df, layer):
-    total = df.count()
-    nulls = df.filter(col("coin").isNull() | col("price_usd").isNull()).count()
-    out_of_range = df.filter((col("price_usd") <= 0) | (col("price_usd") > 10_000_000)).count()
-    
-    print(f"\n[DQ {layer}] total={total} nulls={nulls} out_of_range={out_of_range}")
-    
-    if nulls > 0:
-        print(f"  WARNING: {nulls} null records dropped")
-    if out_of_range > 0:
-        print(f"  WARNING: {out_of_range} out-of-range records dropped")
-    
-    return df.filter(
-        col("coin").isNotNull() &
-        col("price_usd").isNotNull() &
-        (col("price_usd") > 0) &
-        (col("price_usd") <= 10_000_000)
-    )
 
 spark = SparkSession.builder \
     .appName("CryptoLakehouse") \
@@ -70,20 +52,27 @@ producer = KafkaProducer(
     value_serializer=lambda v: json.dumps(v).encode("utf-8")
 )
 
-print("Starting pipeline. Ctrl+C to stop.\n")
-batch = 0
-while True:
-    fetch_and_produce(producer)
+def producer_loop():
+    while True:
+        fetch_and_produce(producer)
+        time.sleep(15)
 
-    raw = spark.read \
-        .format("kafka") \
-        .option("kafka.bootstrap.servers", "localhost:9092") \
-        .option("subscribe", TOPIC) \
-        .option("startingOffsets", "earliest") \
-        .load()
+threading.Thread(target=producer_loop, daemon=True).start()
+
+raw_stream = spark.readStream \
+    .format("kafka") \
+    .option("kafka.bootstrap.servers", "localhost:9092") \
+    .option("subscribe", TOPIC) \
+    .option("startingOffsets", "latest") \
+    .load()
+
+batch_count = [0]
+
+def process_batch(batch_df, batch_id):
+    batch_df.cache()
 
     # Bronze — raw, append only
-    bronze = raw.select(
+    bronze = batch_df.select(
         col("value").cast("string").alias("raw_value"),
         col("timestamp").alias("kafka_ts"),
         current_timestamp().alias("ingested_at")
@@ -91,26 +80,41 @@ while True:
     bronze.write.format("delta").mode("append").save(f"{BASE_PATH}/bronze/crypto")
 
     # Silver — parsed, cleaned
-    silver = raw.select(
+    silver = batch_df.select(
         from_json(col("value").cast("string"), schema).alias("d")
     ).select(
         "d.coin", "d.price_usd", "d.ts",
         current_timestamp().alias("ingested_at")
     )
-    silver = check_quality(silver, "silver")
-
+    silver = check_quality(silver, "silver").cache()
     silver.write.format("delta").mode("append").save(f"{BASE_PATH}/silver/crypto")
 
-    # Gold — average price per coin
-    gold = silver.groupBy("coin").agg(avg("price_usd").alias("avg_price_usd"))
-
+    # Gold — running all-time average per coin across all silver history
+    silver_all = spark.read.format("delta").load(f"{BASE_PATH}/silver/crypto")
+    gold = silver_all.groupBy("coin").agg(avg("price_usd").alias("avg_price_usd"))
     gold.write.format("delta").mode("overwrite").save(f"{BASE_PATH}/gold/crypto")
 
-    batch += 1
-    print(f"\n--- Batch {batch} ---")
+    batch_count[0] += 1
+    print(f"\n--- Batch {batch_count[0]} (id={batch_id}) ---")
     print("Silver:")
     silver.show(truncate=False)
     print("Gold:")
     gold.show(truncate=False)
 
-    time.sleep(15)
+    silver.unpersist()
+    batch_df.unpersist()
+
+print("Starting pipeline. Ctrl+C to stop.\n")
+
+query = raw_stream.writeStream \
+    .foreachBatch(process_batch) \
+    .option("checkpointLocation", f"{BASE_PATH}/checkpoints/crypto") \
+    .trigger(processingTime="15 seconds") \
+    .start()
+
+try:
+    query.awaitTermination()
+except KeyboardInterrupt:
+    query.stop()
+    producer.flush()
+    producer.close()
