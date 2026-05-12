@@ -1,13 +1,16 @@
+import os
 import json
 import time
 import threading
 import requests
+
 from transforms import check_quality
 from kafka import KafkaProducer
 from pyspark.sql import SparkSession
 from pyspark.sql.functions import from_json, col, current_timestamp, avg
 from pyspark.sql.types import StructType, StructField, StringType, DoubleType
 
+os.environ["HADOOP_HOME"] = "C:/hadoop"
 COINS = ["bitcoin", "ethereum", "solana"]
 TOPIC = "crypto-prices"
 BASE_PATH = "C:/Users/pyedp/Documents/Pypline_prac/lakehouse"
@@ -19,6 +22,11 @@ def fetch_and_produce(producer):
             params={"ids": ",".join(COINS), "vs_currencies": "usd"},
             timeout=10
         )
+        if resp.status_code == 429:
+            retry_after = int(resp.headers.get("Retry-After", 60))
+            print(f"Rate limited. Waiting {retry_after}s...")
+            time.sleep(retry_after)
+            return
         resp.raise_for_status()
         data = resp.json()
         for coin, info in data.items():
@@ -39,7 +47,7 @@ spark = SparkSession.builder \
     .config("spark.driver.host", "localhost") \
     .getOrCreate()
 
-spark.sparkContext.setLogLevel("WARN")
+spark.sparkContext.setLogLevel("ERROR")
 
 schema = StructType([
     StructField("coin", StringType()),
@@ -55,7 +63,7 @@ producer = KafkaProducer(
 def producer_loop():
     while True:
         fetch_and_produce(producer)
-        time.sleep(15)
+        time.sleep(30)
 
 threading.Thread(target=producer_loop, daemon=True).start()
 
@@ -101,7 +109,9 @@ def process_batch(batch_df, batch_id):
     print("Gold:")
     gold.show(truncate=False)
 
+    # Unpersist silver as it wasnt present previously 
     silver.unpersist()
+    # unpersist to free up memory
     batch_df.unpersist()
 
 print("Starting pipeline. Ctrl+C to stop.\n")
@@ -110,7 +120,7 @@ query = raw_stream.writeStream \
     .foreachBatch(process_batch) \
     .option("checkpointLocation", f"{BASE_PATH}/checkpoints/crypto") \
     .trigger(processingTime="15 seconds") \
-    .start()
+    .start() 
 
 try:
     query.awaitTermination()
