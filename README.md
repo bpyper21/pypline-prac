@@ -1,6 +1,6 @@
 # pypline-prac
 
-Built this to learn how data pipelines actually work end to end.
+Built this to learn how streaming kafka data pipelines actually work end to end.
 
 Pulls live crypto prices from CoinGecko, throws them into Kafka, 
 processes with Spark and dumps into a Delta lakehouse. 
